@@ -8,6 +8,7 @@ import {
   activate,
   DEFAULT_SETTINGS as BACKEND_DEFAULT_SETTINGS,
   evaluateThread,
+  extractGroupMemberThreads,
   isRetryableCatalogError,
   normalizeSettings,
   readAllActiveThreads,
@@ -1067,6 +1068,145 @@ test("activate registers handlers immediately without blocking on slow settings 
     assert.equal(state.history.length, 1);
     assert.equal(state.history[0].threadId, "thr-old-hist");
     assert.ok(readSettingsCalls >= 1);
+  } finally {
+    dispose();
+    await rm(tempRoot, { recursive: true, force: true });
+  }
+});
+
+test("group member threads (active/muted) are skipped from auto-archive while removed members and legacy hosts remain compatible", async () => {
+  const extracted = extractGroupMemberThreads({
+    rooms: [
+      {
+        roomId: "room-1",
+        title: "Backend Squad",
+        members: [
+          { memberId: "m-1", threadId: "t-active", status: "active" },
+          { memberId: "m-2", threadId: "t-muted", status: "muted" },
+          { memberId: "m-3", threadId: "t-removed", status: "removed" },
+        ],
+      },
+      {
+        roomId: "room-2",
+        title: "Design Review",
+        members: [{ memberId: "m-4", threadId: "t-active", status: "active" }],
+      },
+    ],
+  });
+  assert.equal(extracted.groupThreadSet.has("t-active"), true);
+  assert.equal(extracted.groupThreadSet.has("t-muted"), true);
+  assert.equal(extracted.groupThreadSet.has("t-removed"), false);
+  assert.deepEqual(extracted.groupTitlesMap.get("t-active"), ["Backend Squad", "Design Review"]);
+
+  const nowMs = Date.UTC(2026, 11, 7, 12, 0, 0);
+  const oldSec = Math.floor((nowMs - 10 * 86400_000) / 1000);
+  const settings = normalizeSettings({ retentionDays: 3, skipPinned: false, graceMinutes: 0 });
+  const evalBase = {
+    nowMs,
+    settings,
+    protectedSet: new Set(),
+    pinnedSet: new Set(),
+    groupThreadSet: extracted.groupThreadSet,
+    groupTitlesMap: extracted.groupTitlesMap,
+    treeNodes: {},
+    ownershipMap: new Map(),
+  };
+
+  const activeEval = evaluateThread({ id: "t-active", name: "Agent A", updatedAt: oldSec }, evalBase);
+  assert.equal(activeEval.isGroupMember, true);
+  assert.equal(activeEval.eligible, false);
+  assert.equal(activeEval.skipReason, "group");
+  assert.deepEqual(activeEval.groupTitles, ["Backend Squad", "Design Review"]);
+
+  const mutedEval = evaluateThread({ id: "t-muted", name: "Agent B", updatedAt: oldSec }, evalBase);
+  assert.equal(mutedEval.isGroupMember, true);
+  assert.equal(mutedEval.eligible, false);
+  assert.equal(mutedEval.skipReason, "group");
+
+  const removedEval = evaluateThread({ id: "t-removed", name: "Agent C", updatedAt: oldSec }, evalBase);
+  assert.equal(removedEval.isGroupMember, false);
+  assert.equal(removedEval.eligible, true);
+  assert.equal(removedEval.skipReason, null);
+
+  // End-to-end backend sweep with mock RPC: active/muted group members are never archived
+  const tempRoot = await mkdtemp(path.join(os.tmpdir(), "aag-group-"));
+  const extensionDataDir = path.join(tempRoot, "host-extension-data", "auto-archive-guard");
+  await mkdir(extensionDataDir, { recursive: true });
+
+  const archivedCalls = [];
+  let groupsShouldFail = false;
+  const mockThreads = [
+    { id: "t-active", name: "Group Active", updatedAt: oldSec, status: { type: "idle" } },
+    { id: "t-muted", name: "Group Muted", updatedAt: oldSec, status: { type: "idle" } },
+    { id: "t-removed", name: "Group Removed", updatedAt: oldSec, status: { type: "idle" } },
+    { id: "t-solo", name: "Solo Stale", updatedAt: oldSec, status: { type: "idle" } },
+  ];
+  const rpc = {
+    isOnline: async () => true,
+    request: async (method, params) => {
+      if (method === "codexhost/thread/pins/list") return { threadIds: [] };
+      if (method === "codexhost/thread/tree/snapshot") return { nodes: {} };
+      if (method === "codexhost/workspace/read") return { projects: [], assignments: {}, projectless: [] };
+      if (method === "codexhost/groups/list") {
+        if (groupsShouldFail) throw new Error("Unknown method: codexhost/groups/list");
+        return {
+          rooms: [
+            {
+              roomId: "room-1",
+              title: "Backend Squad",
+              members: [
+                { memberId: "m-1", threadId: "t-active", status: "active" },
+                { memberId: "m-2", threadId: "t-muted", status: "muted" },
+                { memberId: "m-3", threadId: "t-removed", status: "removed" },
+              ],
+            },
+          ],
+        };
+      }
+      if (method === "codexhost/thread/catalog/read") {
+        const live = mockThreads.filter((t) => !archivedCalls.includes(t.id));
+        return {
+          threads: live,
+          ownership: live.map((t) => ({ threadId: t.id, owner: "codex" })),
+          archivedThreadIds: archivedCalls,
+          officialCursor: { live: null },
+        };
+      }
+      if (method === "thread/archive") {
+        archivedCalls.push(params.threadId);
+        return { archived: true };
+      }
+      return {};
+    },
+  };
+
+  const handlers = new Map();
+  const dispose = await activate(
+    {
+      extensionId: "auto-archive-guard",
+      extensionDir: PLUGIN_ROOT,
+      dataDir: extensionDataDir,
+      readSettings: async () => ({ enabled: true, retentionDays: 3, graceMinutes: 0 }),
+      writeSettings: async (values) => values,
+      handle: (method, fn) => handlers.set(method, fn),
+    },
+    { autoSchedule: false, now: () => nowMs, rpc },
+  );
+
+  try {
+    const sweepRes = await handlers.get("runSweep")({ dryRun: false, trigger: "manual" });
+    assert.equal(sweepRes.archivedCount, 2);
+    assert.deepEqual(archivedCalls.sort(), ["t-removed", "t-solo"]);
+
+    // Transient groups/list failure preserves previously known group memberships
+    groupsShouldFail = true;
+    const secondSweep = await handlers.get("runSweep")({ dryRun: false, trigger: "manual" });
+    assert.equal(secondSweep.archivedCount, 0);
+    assert.deepEqual(archivedCalls.sort(), ["t-removed", "t-solo"]);
+
+    // Legacy host without groups/list support degrades cleanly on fresh read
+    const legacyCatalog = await readAllActiveThreads(rpc);
+    assert.equal(legacyCatalog.groupThreadSet.size, 0);
   } finally {
     dispose();
     await rm(tempRoot, { recursive: true, force: true });

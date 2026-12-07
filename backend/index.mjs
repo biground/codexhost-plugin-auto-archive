@@ -219,12 +219,41 @@ function compactThreadRow(thread) {
   };
 }
 
+export function extractGroupMemberThreads(groupsResult) {
+  const groupThreadSet = new Set();
+  const groupTitlesMap = new Map();
+  const rooms = Array.isArray(groupsResult?.rooms) ? groupsResult.rooms : [];
+  for (const room of rooms) {
+    if (!room || typeof room !== "object") continue;
+    const roomTitle = typeof room.title === "string" ? room.title.trim() : "";
+    const members = Array.isArray(room.members) ? room.members : [];
+    for (const member of members) {
+      if (!member || typeof member !== "object") continue;
+      if (member.status === "removed") continue;
+      const threadId = typeof member.threadId === "string" ? member.threadId.trim() : "";
+      if (!threadId) continue;
+      groupThreadSet.add(threadId);
+      if (roomTitle) {
+        const titles = groupTitlesMap.get(threadId);
+        if (!titles) {
+          groupTitlesMap.set(threadId, [roomTitle]);
+        } else if (!titles.includes(roomTitle)) {
+          titles.push(roomTitle);
+        }
+      }
+    }
+  }
+  return { groupThreadSet, groupTitlesMap };
+}
+
 export function evaluateThread(thread, options) {
   const {
     nowMs,
     settings,
     protectedSet,
     pinnedSet,
+    groupThreadSet = new Set(),
+    groupTitlesMap = new Map(),
     treeNodes,
     ownershipMap,
     pendingMap = {},
@@ -242,6 +271,8 @@ export function evaluateThread(thread, options) {
   const thresholdMs = settings.retentionDays * DAY_MS;
   const isProtected = protectedSet.has(id);
   const isPinned = Boolean(thread?.isPinned) || pinnedSet.has(id);
+  const isGroupMember = groupThreadSet.has(id);
+  const groupTitles = groupTitlesMap.get(id) ?? [];
   const treeNode = treeNodes?.[id];
   const isRunning = isThreadBusy(thread, treeNode);
   const isExpired = ageMs !== null && ageMs >= thresholdMs;
@@ -259,6 +290,7 @@ export function evaluateThread(thread, options) {
   if (!isExpired) skipReason = "fresh";
   else if (isProtected) skipReason = "protected";
   else if (isRunning) skipReason = "running";
+  else if (isGroupMember) skipReason = "group";
   else if (settings.skipPinned && isPinned) skipReason = "pinned";
 
   const eligible = Boolean(id) && isExpired && skipReason === null;
@@ -278,6 +310,8 @@ export function evaluateThread(thread, options) {
     daysInactive,
     isProtected,
     isPinned,
+    isGroupMember,
+    groupTitles,
     isRunning,
     isExpired,
     eligible,
@@ -427,14 +461,21 @@ async function requestCatalogPageWithRetry(rpc, params, options = {}) {
 }
 
 export async function readAllActiveThreads(rpc, options = {}) {
-  const { onPage, isAborted, retryDelayMs } = options;
+  const {
+    onPage,
+    isAborted,
+    retryDelayMs,
+    fallbackGroupThreadSet,
+    fallbackGroupTitlesMap,
+  } = options;
   const byId = new Map();
   const ownershipMap = new Map();
   let truncated = false;
 
-  const [pinsResult, treeResult] = await Promise.all([
+  const [pinsResult, treeResult, groupsResult] = await Promise.all([
     rpc.request("codexhost/thread/pins/list", {}).catch(() => null),
     rpc.request("codexhost/thread/tree/snapshot", {}).catch(() => null),
+    rpc.request("codexhost/groups/list", {}).catch(() => null),
   ]);
   const pinnedSet = new Set(
     Array.isArray(pinsResult?.threadIds)
@@ -443,6 +484,15 @@ export async function readAllActiveThreads(rpc, options = {}) {
   );
   const treeNodes =
     treeResult?.nodes && typeof treeResult.nodes === "object" ? treeResult.nodes : {};
+  const { groupThreadSet, groupTitlesMap } =
+    groupsResult && Array.isArray(groupsResult.rooms)
+      ? extractGroupMemberThreads(groupsResult)
+      : {
+          groupThreadSet:
+            fallbackGroupThreadSet instanceof Set ? new Set(fallbackGroupThreadSet) : new Set(),
+          groupTitlesMap:
+            fallbackGroupTitlesMap instanceof Map ? new Map(fallbackGroupTitlesMap) : new Map(),
+        };
 
   let cursor = undefined;
   for (let page = 0; page < MAX_CATALOG_PAGES; page++) {
@@ -487,6 +537,8 @@ export async function readAllActiveThreads(rpc, options = {}) {
       threads: [...byId.values()],
       ownershipMap: new Map(ownershipMap),
       pinnedSet,
+      groupThreadSet,
+      groupTitlesMap,
       treeNodes,
       truncated,
     });
@@ -499,6 +551,8 @@ export async function readAllActiveThreads(rpc, options = {}) {
     threads: [...byId.values()],
     ownershipMap,
     pinnedSet,
+    groupThreadSet,
+    groupTitlesMap,
     treeNodes,
     truncated,
   };
@@ -633,6 +687,8 @@ export async function activate(ctx, options = {}) {
     threads: [],
     ownershipMap: new Map(),
     pinnedSet: new Set(),
+    groupThreadSet: new Set(),
+    groupTitlesMap: new Map(),
     treeNodes: {},
     updatedAt: 0,
     hostConnected: false,
@@ -771,6 +827,8 @@ export async function activate(ctx, options = {}) {
         const fresh = await readAllActiveThreads(rpc, {
           isAborted: () => disposed,
           retryDelayMs: options.pageRetryDelayMs,
+          fallbackGroupThreadSet: catalogCache.groupThreadSet,
+          fallbackGroupTitlesMap: catalogCache.groupTitlesMap,
           onPage: (partial) => {
             if (disposed) return;
             catalogCache = {
@@ -888,6 +946,8 @@ export async function activate(ctx, options = {}) {
           settings,
           protectedSet,
           pinnedSet: catalogCache.pinnedSet,
+          groupThreadSet: catalogCache.groupThreadSet,
+          groupTitlesMap: catalogCache.groupTitlesMap,
           treeNodes: catalogCache.treeNodes,
           ownershipMap: catalogCache.ownershipMap,
           pendingMap: pendingArchives,
@@ -1052,7 +1112,10 @@ export async function activate(ctx, options = {}) {
       if (!dryRun) {
         for (const item of toArchiveNow) {
           if (disposed) break;
-          if (protectedStore.threadIds.includes(item.id)) {
+          if (
+            protectedStore.threadIds.includes(item.id) ||
+            catalogCache.groupThreadSet.has(item.id)
+          ) {
             if (pendingArchives[item.id]) {
               delete pendingArchives[item.id];
               pendingDirty = true;

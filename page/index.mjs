@@ -575,6 +575,13 @@ export async function mount(root, api) {
           if (item.isRunning) {
             tags.push(`<span class="aag-tag is-running">${escapeHtml(msg.badgeRunning)}</span>`);
           }
+          if (item.isGroupMember) {
+            const groupHint =
+              Array.isArray(item.groupTitles) && item.groupTitles.length > 0
+                ? ` title="${escapeHtml(item.groupTitles.join(", "))}"`
+                : "";
+            tags.push(`<span class="aag-tag"${groupHint}>${escapeHtml(msg.badgeGroup)}</span>`);
+          }
           if (item.isPinned) {
             tags.push(`<span class="aag-tag">${escapeHtml(msg.badgePinned)}</span>`);
           }
