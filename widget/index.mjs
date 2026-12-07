@@ -31,8 +31,9 @@ function findWebPluginTab(doc, extensionId = EXTENSION_ID) {
 
 function findWebPluginsSidebarButton(doc) {
   if (!doc?.querySelector) return null;
+  // Prefer v0.37.0+ semantic data-sidebar-entry attribute, falling back to v0.36.0 aria-label selectors.
   const direct = doc.querySelector(
-    'nav button[aria-label="插件"], nav button[aria-label="Plugins"]',
+    'nav button[data-sidebar-entry="codexhost.plugins"], button[data-sidebar-entry="codexhost.plugins"], nav button[aria-label="插件"], nav button[aria-label="Plugins"]',
   );
   if (direct) return direct;
   const candidates = doc.querySelectorAll?.("nav button, button[aria-label]") ?? [];
@@ -43,6 +44,15 @@ function findWebPluginsSidebarButton(doc) {
     }
   }
   return null;
+}
+
+function findCollapsedSecondaryNavToggle(doc) {
+  if (!doc?.querySelector) return null;
+  return (
+    doc.querySelector(
+      '[data-cx-region="sidebar"] button[class*="_panelToggleBtn"][aria-expanded="false"], button[class*="_panelToggleBtn"][aria-expanded="false"]',
+    ) ?? null
+  );
 }
 
 export function openPluginPage({
@@ -104,9 +114,8 @@ export function openPluginPage({
     return { opened: true, mode: "web-tab", cancel: stopRetry };
   }
 
-  const sidebarBtn = findWebPluginsSidebarButton(doc);
-  if (sidebarBtn) {
-    sidebarBtn.click();
+  const openViaSidebarButton = (btn) => {
+    btn.click();
     let attempts = 0;
     const trySelectTab = () => {
       if (signal?.aborted) {
@@ -133,7 +142,54 @@ export function openPluginPage({
         }
       }, pollIntervalMs);
     }
+  };
+
+  const sidebarBtn = findWebPluginsSidebarButton(doc);
+  if (sidebarBtn) {
+    openViaSidebarButton(sidebarBtn);
     return { opened: true, mode: "web-sidebar", cancel: stopRetry };
+  }
+
+  // CodexHost v0.29.0+ allows collapsing the sidebar secondary nav (panelToggleBtn);
+  // expand it first and then open Plugins -> extension page tab.
+  const navToggle = findCollapsedSecondaryNavToggle(doc);
+  if (navToggle) {
+    navToggle.click();
+    let sidebarClicked = false;
+    let attempts = 0;
+    const step = () => {
+      if (signal?.aborted) {
+        stopRetry();
+        return true;
+      }
+      if (doc?.querySelector?.(`[data-host-extension-page="${EXTENSION_ID}"]`)) {
+        stopRetry();
+        return true;
+      }
+      if (!sidebarClicked) {
+        const revealed = findWebPluginsSidebarButton(doc);
+        if (revealed) {
+          sidebarClicked = true;
+          revealed.click();
+        }
+      }
+      const tab = findWebPluginTab(doc);
+      if (tab) {
+        tab.click();
+        stopRetry();
+        return true;
+      }
+      return false;
+    };
+    if (!step()) {
+      retryTimer = setInterval(() => {
+        attempts += 1;
+        if (step() || attempts >= maxAttempts) {
+          stopRetry();
+        }
+      }, pollIntervalMs);
+    }
+    return { opened: true, mode: "web-sidebar-expanded", cancel: stopRetry };
   }
 
   return { opened: false, mode: "web-unavailable", cancel: stopRetry };

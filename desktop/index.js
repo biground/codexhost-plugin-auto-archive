@@ -44,8 +44,8 @@ define({
     }
 
     function extractTitle(element) {
-      const titleNode = element.querySelector("[data-thread-title]");
-      if (titleNode && titleNode.textContent) return titleNode.textContent.trim().slice(0, 180);
+      const titleNode = element.querySelector("[data-thread-title], [data-session-title]");
+      if (titleNode && titleNode.textContent) return titleNode.textContent.replace(/\s+/g, " ").trim().slice(0, 180);
       return (element.textContent || "").replace(/\s+/g, " ").trim().slice(0, 180);
     }
 
@@ -144,11 +144,22 @@ define({
     }
 
     function isLikelySessionMenu(menu, confirmed) {
+      if (menu.classList && menu.classList.contains("settings-extensions-menu--sort")) return false;
+      if (/\b\S*commitMenu\S*\b/.test(menu.className || "")) return false;
+      if (menu.closest && menu.closest("[data-git-layout]")) return false;
       const items = Array.from(menu.querySelectorAll('[role="menuitem"]'));
       if (items.length === 0) return false;
       if (confirmed) return true;
       const text = items.map((el) => el.textContent || "").join("\n");
-      return /归档|取消归档|置顶|重命名|archive|unarchive|pin|rename|fork/i.test(text);
+      const fullText = `${menu.textContent || ""}\n${text}`;
+      if (
+        /重命名(?:分组|分区)|删除(?:分组|分区)|rename\s+section|delete\s+section|默认\s*harness|default\s+harness|置顶工作区|取消置顶工作区|pin\s+workspace|unpin\s+workspace|删除工作区|delete\s+workspace|置顶群聊|取消置顶群聊|删除群聊|解散群聊|pin\s+group|unpin\s+group|delete\s+group|dissolve\s+group|仅记录背景|record\s+only|默认回复成员|default\s+reply\s+to\s+member|default\s+when\s+no\s+@|无\s*@\s*时默认|在侧边栏显示|show\s+in\s+sidebar|提交并推送|commit\s*(?:&|and)\s*push|修补上次提交|amend\s+(?:last\s+)?commit|设为群主|取消群主|set\s+as\s+leader|remove\s+leader|clear\s+leader|移除成员|remove\s+member/i.test(
+          fullText,
+        )
+      ) {
+        return false;
+      }
+      return /归档|取消归档|置顶|重命名|复制工作目录|移到项目|移至项目|archive|unarchive|pin|rename|fork|copy working directory|move to project/i.test(text);
     }
 
     function buildDesktopMenuItem(menu, threadId, title) {
@@ -265,6 +276,10 @@ define({
     function onInteraction(event) {
       const target = event.target instanceof Element ? event.target : null;
       if (!target) return;
+      if (target.closest("[data-group-room-id]")) {
+        lastTrigger = { threadId: null, title: "", at: 0 };
+        return;
+      }
       for (const [element, info] of rowByElement.entries()) {
         if (element.contains(target) && info.threadId) {
           lastTrigger = {
@@ -274,6 +289,13 @@ define({
           };
           return;
         }
+      }
+      if (
+        target.closest(
+          'button[aria-haspopup="menu"], [aria-haspopup="menu"], [aria-haspopup="listbox"], [data-cli-updates-hint], [data-quota-orb-button], [data-sidebar-entry], [data-git-layout], [class*="_newSessionRow"], [class*="_panelList"], [class*="_memberPillMenuBtn"]',
+        )
+      ) {
+        lastTrigger = { threadId: null, title: "", at: 0 };
       }
     }
 

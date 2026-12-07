@@ -232,8 +232,8 @@ export function evaluateThread(thread, options) {
   } = options;
   const id = typeof thread?.id === "string" ? thread.id : "";
   const updatedAtMs =
-    normalizeTimestampMs(thread?.updatedAt) ??
     normalizeTimestampMs(thread?.recencyAt) ??
+    normalizeTimestampMs(thread?.updatedAt) ??
     normalizeTimestampMs(thread?.createdAt);
   const createdAtMs = normalizeTimestampMs(thread?.createdAt) ?? updatedAtMs;
   const referenceMs = settings.dateField === "createdAt" ? createdAtMs : updatedAtMs;
@@ -598,11 +598,29 @@ export async function activate(ctx, options = {}) {
   let nextPendingDueAt = null;
   let lastRunAt = null;
   let lastSummary = null;
-  let protectedStore = normalizeProtectedStore(await readJsonFile(protectedPath, null));
-  let pendingArchives = normalizePendingStore(await readJsonFile(pendingPath, null));
-  let history = await readJsonFile(historyPath, []);
-  if (!Array.isArray(history)) history = [];
-  history = history.slice(0, MAX_HISTORY_ITEMS);
+  let protectedStore = { threadIds: [], meta: {} };
+  let pendingArchives = {};
+  let history = [];
+  let storageReadyPromise = null;
+
+  function ensureStorageReady() {
+    if (!storageReadyPromise) {
+      storageReadyPromise = Promise.all([
+        readJsonFile(protectedPath, null),
+        readJsonFile(pendingPath, null),
+        readJsonFile(historyPath, []),
+      ])
+        .then(([rawProtected, rawPending, rawHistory]) => {
+          protectedStore = normalizeProtectedStore(rawProtected);
+          pendingArchives = normalizePendingStore(rawPending);
+          history = Array.isArray(rawHistory) ? rawHistory.slice(0, MAX_HISTORY_ITEMS) : [];
+        })
+        .catch(() => {
+          // Keep safe defaults if local storage files are temporarily unreadable.
+        });
+    }
+    return storageReadyPromise;
+  }
 
   let workspaceCache = {
     projects: [],
@@ -713,6 +731,7 @@ export async function activate(ctx, options = {}) {
   }
 
   async function saveSettings(patch) {
+    await ensureStorageReady();
     const current = await loadSettings();
     const next = normalizeSettings({ ...current, ...patch });
     await ctx.writeSettings(next);
@@ -966,6 +985,7 @@ export async function activate(ctx, options = {}) {
     }
     sweeping = true;
     try {
+      await ensureStorageReady();
       const settings = await loadSettings();
       if (refresh || catalogCache.updatedAt === 0) {
         await refreshCatalogInBackground(true);
@@ -1182,19 +1202,16 @@ export async function activate(ctx, options = {}) {
     scanTimer.unref?.();
   }
 
-  const initialSettings = await loadSettings();
-  if (options.autoSchedule !== false) {
-    scheduleNext(initialSettings, INITIAL_SWEEP_DELAY_MS);
-    schedulePendingFlush(initialSettings);
-    void refreshCatalogInBackground(true);
-  }
-
-  ctx.handle("getProtected", async () => ({
-    protectedThreadIds: protectedStore.threadIds,
-    protectedMeta: protectedStore.meta,
-  }));
+  ctx.handle("getProtected", async () => {
+    await ensureStorageReady();
+    return {
+      protectedThreadIds: protectedStore.threadIds,
+      protectedMeta: protectedStore.meta,
+    };
+  });
 
   ctx.handle("getState", async (params) => {
+    await ensureStorageReady();
     const settings = await loadSettings();
     if (settings.enabled && nextRunAt === null && options.autoSchedule !== false) {
       scheduleNext(settings);
@@ -1252,6 +1269,7 @@ export async function activate(ctx, options = {}) {
   });
 
   ctx.handle("listThreads", async (params) => {
+    await ensureStorageReady();
     const settings = await loadSettings();
     const forceRefresh = Boolean(params?.refresh);
     const online = await rpc.isOnline();
@@ -1279,6 +1297,7 @@ export async function activate(ctx, options = {}) {
   });
 
   ctx.handle("listArchived", async (params) => {
+    await ensureStorageReady();
     const forceRefresh = Boolean(params?.refresh);
     const syncWait = Boolean(params?.sync);
     const online = await rpc.isOnline();
@@ -1312,6 +1331,7 @@ export async function activate(ctx, options = {}) {
   });
 
   ctx.handle("toggleProtect", async (params) => {
+    await ensureStorageReady();
     const threadId = typeof params?.threadId === "string" ? params.threadId.trim() : "";
     if (!threadId) throw new Error("threadId is required");
     const set = new Set(protectedStore.threadIds);
@@ -1346,6 +1366,7 @@ export async function activate(ctx, options = {}) {
   });
 
   ctx.handle("runSweep", async (params) => {
+    await ensureStorageReady();
     const dryRun = Boolean(params?.dryRun);
     const asyncMode = Boolean(params?.async);
     const trigger = params?.trigger === "auto" ? "auto" : "manual";
@@ -1394,6 +1415,7 @@ export async function activate(ctx, options = {}) {
   });
 
   ctx.handle("unarchiveThread", async (params) => {
+    await ensureStorageReady();
     const threadId = typeof params?.threadId === "string" ? params.threadId.trim() : "";
     if (!threadId) throw new Error("threadId is required");
     await rpc.request("thread/unarchive", { threadId });
@@ -1426,10 +1448,27 @@ export async function activate(ctx, options = {}) {
   });
 
   ctx.handle("clearHistory", async () => {
+    await ensureStorageReady();
     history = [];
     await writeJsonFileAtomic(historyPath, history).catch(() => undefined);
     return { cleared: true };
   });
+
+  // Hydrate persisted state and kick off background scheduling asynchronously so
+  // activate() never blocks on disk I/O or Host settings IPC under startup load.
+  void (async () => {
+    try {
+      await ensureStorageReady();
+      if (disposed || options.autoSchedule === false) return;
+      const initialSettings = await loadSettings();
+      if (disposed) return;
+      scheduleNext(initialSettings, INITIAL_SWEEP_DELAY_MS);
+      schedulePendingFlush(initialSettings);
+      void refreshCatalogInBackground(true);
+    } catch {
+      // Never allow background startup hydration to cause an unhandled rejection.
+    }
+  })();
 
   return () => {
     disposed = true;
